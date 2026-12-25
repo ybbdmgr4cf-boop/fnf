@@ -1,0 +1,39 @@
+workflows:
+  instyler-ios:
+    name: Instyler iOS (unsigned IPA for E-Sign)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Find Xcode project
+        script: |
+          set -e
+          PROJECT_PATH=$(find . -name "FNFModInstaller.xcodeproj" -type d -print -quit)
+          if [ -z "$PROJECT_PATH" ]; then
+            echo "ERROR: FNFModInstaller.xcodeproj not found. Upload the extracted project files to GitHub."
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$PROJECT_PATH")
+          echo "Found project: $PROJECT_PATH"
+          xcodebuild -resolvePackageDependencies \
+            -project "$PROJECT_PATH" \
+            -scheme FNFModInstaller
+          xcodebuild \
+            -project "$PROJECT_PATH" \
+            -scheme FNFModInstaller \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/FNFModInstaller.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: Built .app was not found."
+            exit 1
+          fi
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          /usr/bin/zip -r Instyler-unsigned.ipa Payload
+    artifacts:
+      - Instyler-unsigned.ipa
