@@ -1,76 +1,80 @@
 workflows:
   instyler-ios:
-    name: Instyler iOS
+    name: Instyler iOS (unsigned IPA for E-Sign)
     max_build_duration: 60
     instance_type: mac_mini_m2
-
     environment:
       xcode: latest
-
     scripts:
       - name: Extract project archive
         script: |
           set -e
-          ZIP_FILE=$(find . -maxdepth 1 -type f -iname "*.zip" -print -quit)
-
+          ZIP_FILE=$(find . -maxdepth 1 -type f -iname '*.zip' -print -quit)
           if [ -n "$ZIP_FILE" ]; then
-            mkdir -p extracted-project
+            echo "Extracting $ZIP_FILE"
             unzip -o "$ZIP_FILE" -d extracted-project
           fi
 
-      - name: Find Xcode project
+      - name: Fix ZIPFoundation version in project
         script: |
           set -e
+          echo "=== Searching for ZIPFoundation version requirement ==="
 
-          PROJECT_PATH=$(find . -name "*.xcodeproj" -type d -print -quit)
+          # 1. Исправляем project.pbxproj (там может быть requirement 2.6.0..<3.0.0)
+          PBXPROJ=$(find . -name "project.pbxproj" -type f -print -quit)
+          if [ -n "$PBXPROJ" ]; then
+            echo "Found $PBXPROJ"
+            # Заменяем любые диапазоны 2.x.x..<3.0.0 на 0.9.21
+            sed -i '' 's/2\.[0-9]*\.[0-9]*\.\.<3\.0\.0/0.9.21/g' "$PBXPROJ"
+            sed -i '' 's/"2\.[0-9]*\.[0-9]*"/"0.9.21"/g' "$PBXPROJ"
+            sed -i '' 's/2\.[0-9]*\.[0-9]*/0.9.21/g' "$PBXPROJ"
+            echo "--- ZIPFoundation lines after fix ---"
+            grep -i "zipfoundation\|0.9.21\|2\." "$PBXPROJ" | head -20 || true
+          else
+            echo "project.pbxproj not found"
+          fi
 
+          # 2. Исправляем Package.resolved, если он есть
+          RESOLVED=$(find . -name "Package.resolved" -type f -print -quit)
+          if [ -n "$RESOLVED" ]; then
+            echo "Found $RESOLVED"
+            sed -i '' 's/"version" : "2\.[0-9]*\.[0-9]*"/"version" : "0.9.21"/g' "$RESOLVED"
+            sed -i '' 's/"version": "2\.[0-9]*\.[0-9]*"/"version": "0.9.21"/g' "$RESOLVED"
+            cat "$RESOLVED"
+          else
+            echo "Package.resolved not found"
+          fi
+
+      - name: Build unsigned IPA
+        script: |
+          set -e
+          PROJECT_PATH=$(find . -name "FNFModInstaller.xcodeproj" -type d -print -quit)
           if [ -z "$PROJECT_PATH" ]; then
-            echo "ERROR: Xcode project not found"
+            echo "ERROR: FNFModInstaller.xcodeproj not found. Upload the Instyler project ZIP to the repository root."
             exit 1
           fi
 
-          echo "Found: $PROJECT_PATH"
-          echo "PROJECT_PATH=$PROJECT_PATH" >> "$CM_ENV"
-
-      - name: Build Instyler
-        script: |
-          set -e
-
-          PROJECT_PATH="$PROJECT_PATH"
-
-          SCHEME=$(xcodebuild -list -json -project "$PROJECT_PATH" | python3 -c '
-          import json,sys
-          d=json.load(sys.stdin)
-          print(d["project"]["schemes"][0])
-          ')
-
-          echo "Using scheme: $SCHEME"
+          xcodebuild -resolvePackageDependencies \
+            -project "$PROJECT_PATH" \
+            -scheme FNFModInstaller
 
           xcodebuild \
             -project "$PROJECT_PATH" \
-            -scheme "$SCHEME" \
+            -scheme FNFModInstaller \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build/DerivedData \
             CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Package IPA
-        script: |
-          set -e
-
-          APP_PATH=$(find build/DerivedData/Build/Products \
-            -name "*.app" -type d -print -quit)
-
-          if [ -z "$APP_PATH" ]; then
-            echo "ERROR: APP not found"
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/FNFModInstaller.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: Built .app was not found."
             exit 1
           fi
 
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
-          zip -r Instyler-unsigned.ipa Payload
-
+          /usr/bin/zip -r Instyler-unsigned.ipa Payload
     artifacts:
       - Instyler-unsigned.ipa
-      - /tmp/xcodebuild_logs/*.log
