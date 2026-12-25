@@ -1,80 +1,321 @@
-workflows:
-  instyler-ios:
-    name: Instyler iOS (unsigned IPA for E-Sign)
-    max_build_duration: 60
-    instance_type: mac_mini_m2
-    environment:
-      xcode: latest
-    scripts:
-      - name: Extract project archive
-        script: |
-          set -e
-          ZIP_FILE=$(find . -maxdepth 1 -type f -iname '*.zip' -print -quit)
-          if [ -n "$ZIP_FILE" ]; then
-            echo "Extracting $ZIP_FILE"
-            unzip -o "$ZIP_FILE" -d extracted-project
-          fi
+import SwiftUI
+import ZIPFoundation
 
-      - name: Fix ZIPFoundation version in project
-        script: |
-          set -e
-          echo "=== Searching for ZIPFoundation version requirement ==="
+// MARK: - Модели
 
-          # 1. Исправляем project.pbxproj (там может быть requirement 2.6.0..<3.0.0)
-          PBXPROJ=$(find . -name "project.pbxproj" -type f -print -quit)
-          if [ -n "$PBXPROJ" ]; then
-            echo "Found $PBXPROJ"
-            # Заменяем любые диапазоны 2.x.x..<3.0.0 на 0.9.21
-            sed -i '' 's/2\.[0-9]*\.[0-9]*\.\.<3\.0\.0/0.9.21/g' "$PBXPROJ"
-            sed -i '' 's/"2\.[0-9]*\.[0-9]*"/"0.9.21"/g' "$PBXPROJ"
-            sed -i '' 's/2\.[0-9]*\.[0-9]*/0.9.21/g' "$PBXPROJ"
-            echo "--- ZIPFoundation lines after fix ---"
-            grep -i "zipfoundation\|0.9.21\|2\." "$PBXPROJ" | head -20 || true
-          else
-            echo "project.pbxproj not found"
-          fi
+struct ModItem: Identifiable, Hashable {
+    let id = UUID()
+    let name: String
+    let url: URL
+}
 
-          # 2. Исправляем Package.resolved, если он есть
-          RESOLVED=$(find . -name "Package.resolved" -type f -print -quit)
-          if [ -n "$RESOLVED" ]; then
-            echo "Found $RESOLVED"
-            sed -i '' 's/"version" : "2\.[0-9]*\.[0-9]*"/"version" : "0.9.21"/g' "$RESOLVED"
-            sed -i '' 's/"version": "2\.[0-9]*\.[0-9]*"/"version": "0.9.21"/g' "$RESOLVED"
-            cat "$RESOLVED"
-          else
-            echo "Package.resolved not found"
-          fi
+enum AppError: LocalizedError {
+    case badArchive
+    case cannotCreateArchive
+    case emptyFolder
 
-      - name: Build unsigned IPA
-        script: |
-          set -e
-          PROJECT_PATH=$(find . -name "FNFModInstaller.xcodeproj" -type d -print -quit)
-          if [ -z "$PROJECT_PATH" ]; then
-            echo "ERROR: FNFModInstaller.xcodeproj not found. Upload the Instyler project ZIP to the repository root."
-            exit 1
-          fi
+    var errorDescription: String? {
+        switch self {
+        case .badArchive: return "Не удалось открыть архив."
+        case .cannotCreateArchive: return "Не удалось создать архив."
+        case .emptyFolder: return "Папка пуста."
+        }
+    }
+}
 
-          xcodebuild -resolvePackageDependencies \
-            -project "$PROJECT_PATH" \
-            -scheme FNFModInstaller
+final class ModStore: ObservableObject {
+    @Published var mods: [ModItem] = []
+    @Published var selectedModID: UUID?
 
-          xcodebuild \
-            -project "$PROJECT_PATH" \
-            -scheme FNFModInstaller \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build/DerivedData \
-            CODE_SIGNING_ALLOWED=NO \
-            build
+    private let fm = FileManager.default
 
-          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/FNFModInstaller.app"
-          if [ ! -d "$APP_PATH" ]; then
-            echo "ERROR: Built .app was not found."
-            exit 1
-          fi
+    var modsDirectory: URL {
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("Mods", isDirectory: true)
+    }
 
-          mkdir -p Payload
-          cp -R "$APP_PATH" Payload/
-          /usr/bin/zip -r Instyler-unsigned.ipa Payload
-    artifacts:
-      - Instyler-unsigned.ipa
+    init() {
+        try? fm.createDirectory(at: modsDirectory, withIntermediateDirectories: true)
+        loadMods()
+    }
+
+    func loadMods() {
+        guard let items = try? fm.contentsOfDirectory(at: modsDirectory, includingPropertiesForKeys: nil) else {
+            mods = []
+            return
+        }
+        mods = items
+            .filter { $0.pathExtension.lowercased() == "zip" }
+            .map { ModItem(name: $0.deletingPathExtension().lastPathComponent, url: $0) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    func importZip(from url: URL) throws {
+        let dest = modsDirectory.appendingPathComponent(url.lastPathComponent)
+        try? fm.removeItem(at: dest)
+        try fm.copyItem(at: url, to: dest)
+        loadMods()
+    }
+
+    func delete(_ item: ModItem) {
+        try? fm.removeItem(at: item.url)
+        loadMods()
+    }
+
+    func install(_ item: ModItem, to destination: URL) throws {
+        if fm.fileExists(atPath: destination.path) {
+            try fm.removeItem(at: destination)
+        }
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+
+        let archive: Archive
+        do {
+            archive = try Archive(url: item.url, accessMode: .read)
+        } catch {
+            throw AppError.badArchive
+        }
+
+        for entry in archive {
+            let outURL = destination.appendingPathComponent(entry.path)
+            _ = try archive.extract(entry, to: outURL)
+        }
+    }
+
+    func exportFolder(_ folder: URL, name: String) throws -> URL {
+        let fm = FileManager.default
+        let out = fm.temporaryDirectory.appendingPathComponent("\(name).zip")
+        try? fm.removeItem(at: out)
+
+        let archive: Archive
+        do {
+            archive = try Archive(url: out, accessMode: .create)
+        } catch {
+            throw AppError.cannotCreateArchive
+        }
+
+        guard let enumerator = fm.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            throw AppError.emptyFolder
+        }
+
+        var hasFiles = false
+        for case let fileURL as URL in enumerator {
+            let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey])
+            guard values.isRegularFile == true else { continue }
+            hasFiles = true
+            let relative = fileURL.path.replacingOccurrences(of: folder.path + "/", with: "")
+            try archive.addEntry(with: relative, relativeTo: folder)
+        }
+
+        if !hasFiles { throw AppError.emptyFolder }
+        return out
+    }
+}
+
+// MARK: - UI
+
+struct ContentView: View {
+    @StateObject private var store = ModStore()
+    @State private var showImporter = false
+    @State private var showExporter = false
+    @State private var exportURL: URL?
+    @State private var errorMessage: String?
+
+    var selected: ModItem? { store.mods.first { $0.id == store.selectedModID } }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    header
+                    installButton
+                    modsSection
+                    if let selected { selectedSection(selected) }
+                }
+                .padding()
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("FNF Mod Installer")
+            .fileImporter(
+                isPresented: $showImporter,
+                allowedContentTypes: [.zip],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    do {
+                        try store.importZip(from: url)
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                case .failure(let error):
+                    errorMessage = error.localizedDescription
+                }
+            }
+            .fileExporter(
+                isPresented: $showExporter,
+                document: exportURL.map { ZipDocument(url: $0) },
+                contentType: .zip,
+                defaultFilename: "ModExport"
+            ) { _ in }
+            .alert("Ошибка", isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(errorMessage ?? "")
+            }
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("FNF Mod Installer")
+                .font(.largeTitle.bold())
+            Text("Устанавливайте ZIP-моды в папку игры")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var installButton: some View {
+        Button {
+            showImporter = true
+        } label: {
+            Label("Импортировать ZIP-мод", systemImage: "square.and.arrow.down")
+                .frame(maxWidth: .infinity)
+                .padding()
+                .background(Color.accentColor)
+                .foregroundStyle(.white)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    private var modsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Мои моды", systemImage: "folder").font(.title2.bold())
+
+            if store.mods.isEmpty {
+                VStack(spacing: 16) {
+                    Image(systemName: "archivebox")
+                        .font(.system(size: 48))
+                        .foregroundStyle(.secondary)
+                    Text("Пока нет модов")
+                        .font(.title3.bold())
+                    Text("Нажми «Импортировать ZIP-мод», чтобы добавить архив из приложения «Файлы».")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 40)
+                .background(Color(.secondarySystemGroupedBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+            } else {
+                ForEach(store.mods) { mod in
+                    Button {
+                        store.selectedModID = mod.id
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(mod.name).font(.headline)
+                                Text(mod.url.lastPathComponent)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if store.selectedModID == mod.id {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.accent)
+                            }
+                        }
+                        .padding()
+                        .background(Color(.secondarySystemGroupedBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button(role: .destructive) {
+                            store.delete(mod)
+                        } label: {
+                            Label("Удалить", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func selectedSection(_ mod: ModItem) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Выбранный мод").font(.title3.bold())
+            Text(mod.name).font(.headline)
+
+            Button {
+                do {
+                    let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                    let dest = docs.appendingPathComponent("FNFMods/\(mod.name)", isDirectory: true)
+                    try store.install(mod, to: dest)
+                    errorMessage = "Мод установлен в \(dest.path)"
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            } label: {
+                Label("Установить мод", systemImage: "arrow.down.to.line")
+                    .frame(maxWidth: .infinity)
+                    .padding()
+                    .background(Color.green)
+                    .foregroundStyle(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+
+            Button {
+                do {
+                    let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                    let folder = docs.appendingPathComponent("FNFMods/\(mod.name)", isDirectory: true)
+                    exportURL = try store.exportFolder(folder, name: mod.name)
+                    showExporter = true
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            } label: {
+                Label("Экспортировать папку", systemImage: "square.and.arrow.up")
+                    .frame(maxWidth: .infinity)
+                    .padding()
+                    .background(Color.blue)
+                    .foregroundStyle(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .padding()
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+// MARK: - FileDocument для экспорта ZIP
+
+struct ZipDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.zip] }
+
+    let url: URL
+
+    init(url: URL) {
+        self.url = url
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".zip")
+        try data.write(to: tmp)
+        self.url = tmp
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        let data = try Data(contentsOf: url)
+        return FileWrapper(regularFileWithContents: data)
+    }
+}
