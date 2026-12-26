@@ -19,13 +19,18 @@ workflows:
         script: |
           set -e
           PBXPROJ=$(find . -name "project.pbxproj" -type f -print -quit)
-          if [ -n "$PBXPROJ" ]; then
-            sed -i '' 's/2\.[0-9]*\.[0-9]*\.\.<3\.0\.0/0.9.21/g' "$PBXPROJ"
+          echo "PBXPROJ=$PBXPROJ"
+          if [ -z "$PBXPROJ" ]; then
+            echo "ERROR: project.pbxproj not found"
+            exit 1
           fi
-          RESOLVED=$(find . -name "Package.resolved" -type f -print -quit)
-          if [ -n "$RESOLVED" ]; then
-            sed -i '' 's/"version" : "2\.[0-9]*\.[0-9]*"/"version" : "0.9.21"/g' "$RESOLVED"
-          fi
+          echo "=== BEFORE ==="
+          grep -n "2.6.0\|ZIPFoundation" "$PBXPROJ" || true
+          sed -i '' 's/2\.6\.0/0.9.21/g' "$PBXPROJ"
+          sed -i '' 's/2\.[0-9]*\.[0-9]*/0.9.21/g' "$PBXPROJ"
+          echo "=== AFTER ==="
+          grep -n "0.9.21\|ZIPFoundation" "$PBXPROJ" || true
+          find . -name "Package.resolved" -delete || true
 
       - name: Build unsigned IPA
         script: |
